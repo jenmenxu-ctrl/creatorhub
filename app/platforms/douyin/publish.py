@@ -118,7 +118,7 @@ _COVER_CONFIRM_SEL = (
     '[role="dialog"] button:has-text("保存")',
 )
 # 仅阻塞真正未完成上传/转码的状态，不等待封面推荐生成与发布助手检测
-_UPLOAD_BUSY_KW = ("正在上传", "转码中", "视频处理中")
+_UPLOAD_BUSY_KW = ("正在上传", "取消上传", "转码中", "视频处理中")
 _UPLOAD_ERR_KW = ("上传失败", "转码失败", "视频过大", "文件过大", "超过限制", "格式不支持", "不支持该格式")
 _BLOCKED_KW = ("请选择封面", "请上传封面", "请添加封面", "请等待视频上传", "视频上传中", "标题不能为空", "发布失败")
 # 抖音风控人工验证(短信验证码 / 扫码 / 滑块):需用户在弹出窗口里手动完成,不能自动化
@@ -221,10 +221,12 @@ async def _read_upload_progress(page) -> str:
 
 
 async def _wait_upload_complete(page, timeout_ms: int, on_stage=None,
-                                net_monitor=None, size_label: str = "") -> str:
+                                net_monitor=None, size_label: str = "",
+                                require_reupload_ready: bool = False) -> str:
     """等待预览区真实上传进度与转码完成（进度推进自动续期）；忽略封面推荐生成及底部静态提示。"""
     tracker = UploadProgressTracker(max(30.0, timeout_ms / 1000.0))
     last_prog = ""
+    reupload_cap = min(240.0, max(30.0, timeout_ms / 1000.0))
     while True:
         err_kw = await _visible_any(page, _UPLOAD_ERR_KW)
         if err_kw:
@@ -232,6 +234,9 @@ async def _wait_upload_complete(page, timeout_ms: int, on_stage=None,
         prog_txt = await _read_upload_progress(page)
         prog_busy = bool(prog_txt and "%" in prog_txt and "100%" not in prog_txt)
         busy_kw = await _visible_any(page, _UPLOAD_BUSY_KW)
+        reupload_ready = True
+        if require_reupload_ready:
+            reupload_ready = bool(await _visible_any(page, ("重新上传",)))
         if prog_busy:
             tracker.note_activity(f"uploading:{prog_txt}", phase="uploading", label=prog_txt)
             if prog_txt != last_prog:
@@ -242,9 +247,19 @@ async def _wait_upload_complete(page, timeout_ms: int, on_stage=None,
             if last_prog != busy_kw:
                 last_prog = busy_kw
                 await _notify_stage(on_stage, f"正在{busy_kw}…")
+        elif require_reupload_ready and not reupload_ready and tracker.elapsed() < reupload_cap:
+            if net_monitor is not None and net_monitor.consume_new():
+                tracker.note_pulse(phase="uploading")
+            if last_prog != "reupload_wait":
+                last_prog = "reupload_wait"
+                await _notify_stage(on_stage, "正在等待抖音视频上传完成…")
         if net_monitor is not None and net_monitor.consume_new():
             tracker.note_pulse(phase="uploading")
-        if not prog_busy and not busy_kw:
+        if (
+            not prog_busy
+            and not busy_kw
+            and (not require_reupload_ready or reupload_ready or tracker.elapsed() >= reupload_cap)
+        ):
             return ""
         reason = tracker.timeout_reason()
         if reason:
@@ -615,6 +630,30 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
 
     ctx = await mgr.open_headed(identity)
     page = await ctx.new_page()
+    try:
+        cdp = await ctx.new_cdp_session(page)
+        try:
+            win = await cdp.send("Browser.getWindowForTarget")
+            win_id = win.get("windowId")
+            bounds = win.get("bounds") or {}
+            cur_w = int(bounds.get("width") or 0)
+            cur_h = int(bounds.get("height") or 0)
+            if win_id and (cur_w < 1280 or cur_h < 820):
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": win_id,
+                        "bounds": {
+                            "width": max(1360, cur_w),
+                            "height": max(900, cur_h),
+                            "windowState": "normal",
+                        },
+                    },
+                )
+        finally:
+            await cdp.detach()
+    except Exception:
+        pass
 
     # 保险:平时用 set_input_files(不触发 filechooser),意外 filechooser 自动取消避免卡死；
     # 主动上传自定义封面期间由 fc_state["cover_file"] 接管并注入封面图。
@@ -652,7 +691,10 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
                 return
             if str(getattr(response.request, "method", "") or "").upper() != "POST":
                 return
-            path = urlparse(str(response.url or "")).path.lower()
+            full_url = str(response.url or "")
+            path = urlparse(full_url).path.lower()
+            if "creator.douyin.com" in full_url.lower() and ("/web/api/" in path or "/aweme/" in path):
+                _log(f"发布后POST响应 status={getattr(response, 'status', '?')} path={path}")
             if save_as_draft:
                 if not any(seg in path for seg in (
                     "/web/api/media/draft/",
@@ -714,6 +756,22 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
         if "passport" in page.url or "/login" in page.url:
             await _dump(page, "loggedout")
             return False, "", "logged_out:抖音创作平台未登录,请先在账号页点「创作者登录」"
+        inline_logged_out = False
+        try:
+            inline_logged_out = bool(await page.evaluate(
+                """() => {
+                    if (document.querySelector('input[type="file"]')) return false;
+                    const text = (document.body && document.body.innerText) || '';
+                    return text.includes('扫码登录') && (
+                        text.includes('如何扫码') || text.includes('验证码登录')
+                    );
+                }"""
+            ))
+        except Exception:
+            inline_logged_out = False
+        if inline_logged_out:
+            await _dump(page, "loggedout")
+            return False, "", "logged_out:抖音创作平台未登录或登录态已失效，请重新扫码登录"
         await _notify_stage(on_stage, "正在打开发布页并上传媒体…")
         if media_type == "images":
             await _click_first(page, _TAB_IMAGE, timeout=2000)
@@ -770,7 +828,8 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
             )
             upload_err = await _wait_upload_complete(
                 page, upload_wait_ms, on_stage=on_stage,
-                net_monitor=net_monitor, size_label=size_label)
+                net_monitor=net_monitor, size_label=size_label,
+                require_reupload_ready=(media_type == "video"))
         finally:
             net_monitor.detach()
         if upload_err:
@@ -804,10 +863,25 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
             pass
         await _notify_submit(on_submit)
         submitted["clicked"] = True
+        async def _log_toasts(tag_label: str) -> None:
+            try:
+                toasts = await page.evaluate(
+                    """() => Array.from(document.querySelectorAll(
+                        '[role="alert"], .semi-toast-content, [class*="toast"], [class*="notice-content"]'
+                    )).map(el => (el.innerText || '').trim()).filter(Boolean).slice(0, 6)"""
+                )
+                if toasts:
+                    _log(f"{tag_label}提示: {toasts}")
+            except Exception:
+                pass
+
         try:
+            btn_box = await btn.bounding_box()
             await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=5000)
-            _log(f"已点击{action_label}按钮")
+            _log(f"已点击{action_label}按钮 box={btn_box}")
             await _notify_stage(on_stage, f"已点击「{action_label}」，等待抖音确认…")
+            await human_wait(page, 1200)
+            await _log_toasts(f"点击{action_label}后")
         except Exception:
             await _dump(page, "clickfail")
             return False, "", (f"write_uncertain:{action_label}按钮点击状态未知(可能已被触发或被弹层遮挡)，"
@@ -817,7 +891,9 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
         # 或严格成功文案+管理页实查，绝不单靠页面宽泛文本("已发布/审核中")假阳性结束。
         ok = False
         deadline = float(max(1, int(timeout_seconds)))
+        wait_start = asyncio.get_running_loop().time()
         waited, verify_notified, toast_seen_at = 0.0, False, None
+        retried_click = False
         success_kw = _DRAFT_SUCCESS_KW if save_as_draft else _SUCCESS_KW
         while waited < deadline:
             if create_state["accepted"] and (save_as_draft or create_state["post_id"]):
@@ -860,6 +936,26 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
                          f"请到抖音创作中心确认（系统不会自动重发）。"
                          f"{'诊断截图: ' + png if png else ''}")
                 break
+            if (
+                not retried_click
+                and waited >= 15.0
+                and not create_state["seen"]
+                and not verify_notified
+                and not create_state["verify_hint"]
+                and not create_state["rejected"]
+                and ("/post/video" in str(page.url or "") or "/content/upload" in str(page.url or ""))
+            ):
+                retried_click = True
+                _pub_log.warning("点击%s后 15s 未收到创建请求，执行一次补点", action_label)
+                try:
+                    retry_btn = await _primary_publish_button(page, save_as_draft=save_as_draft)
+                    if retry_btn is not None:
+                        await retry_btn.scroll_into_view_if_needed(timeout=3000)
+                        await retry_btn.evaluate("el => el.click()")
+                        await human_wait(page, 1200)
+                        await _log_toasts(f"补点{action_label}后")
+                except Exception:
+                    pass
             hit = await _visible_any(page, success_kw)
             if hit and not create_state["rejected"]:
                 if save_as_draft or create_state["accepted"]:
@@ -880,7 +976,8 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
                                  "请到抖音「作品管理」手动核对（系统不会自动重发）。"
                                  + (f"诊断截图: {png}" if png else ""))
                     break
-            waited += await human_wait(page, 2000)
+            await human_wait(page, 2000)
+            waited = asyncio.get_running_loop().time() - wait_start
         if ok:
             if not save_as_draft and create_state["post_id"].isdigit() and visibility != "private":
                 result_url = f"https://www.douyin.com/video/{create_state['post_id']}"
@@ -908,6 +1005,11 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
         prefix = "write_uncertain:" if submitted["clicked"] else ""
         error = f"{prefix}发布异常: {e!r}"
     finally:
+        if ok:
+            try:
+                await mgr._cache_storage_state_before_close(identity, ctx)
+            except Exception:
+                pass
         try:
             page.remove_listener("response", on_response)
         except Exception:

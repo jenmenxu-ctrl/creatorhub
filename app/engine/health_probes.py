@@ -186,6 +186,7 @@ class HealthProbeMixin:
         expected_creator_state: str = "",
         *,
         scope: str = "read",
+        sync_creator: bool | None = None,
         sync_cookie_str: bool = False,
         note: str = "已同步浏览器最新登录态",
     ) -> bool:
@@ -212,6 +213,7 @@ class HealthProbeMixin:
             expected_state=expected_state,
             expected_creator_state=expected_creator_state,
             scope=scope,
+            sync_creator=sync_creator,
             sync_cookie_str=sync_cookie_str,
             keepalive_note=note,
         )

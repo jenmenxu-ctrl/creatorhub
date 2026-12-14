@@ -25,6 +25,15 @@ from patchright.async_api import BrowserContext, async_playwright
 
 _log = logging.getLogger("creatorhub.browser.manager")
 
+
+def _is_closed_driver_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return (
+        "writeunixtransport closed=true" in msg
+        or "the handler is closed" in msg
+        or "connection closed while reading from the driver" in msg
+    )
+
 from ..windowing import (CHROMIUM_WINDOW_CLASSES, bring_window_to_front,
                          capture_window_snapshot)
 from .backends import (
@@ -228,8 +237,19 @@ def _cookie_expired(cookie: dict, now: float) -> bool:
     return val > 0 and val <= now
 
 
+def _cookie_expires_ts(cookie: dict) -> float:
+    expires = cookie.get("expires")
+    if expires is None or isinstance(expires, bool):
+        return 0.0
+    try:
+        val = float(expires)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if val > 0 else 0.0
+
+
 def _bridge_cookies(states: tuple, existing: List[dict] | None = None) -> List[dict]:
-    """Return usable storage_state cookies missing from the live profile.
+    """Return usable storage_state cookies missing or fresher than live profile.
 
     Chromium removes session cookies when a persistent context is closed.  A
     profile can therefore be non-empty while an auth cookie captured in
@@ -237,19 +257,23 @@ def _bridge_cookies(states: tuple, existing: List[dict] | None = None) -> List[d
     ``_finder_auth``/``sessionid`` hand-off from the headed login context to
     the background context.
 
-    Existing non-empty, unexpired profile cookies win so an older DB snapshot
-    never overwrites a cookie Chromium has refreshed since the last snapshot,
-    while empty or expired leftovers on disk cannot block restoring a valid
-    session cookie.
+    Existing non-empty, unexpired profile cookies win when their expiry is
+    equal to or newer than the DB snapshot, while a strictly fresher DB cookie
+    (e.g. after re-login or account merge, ``expires > existing + 60s``)
+    replaces stale persistent cookies left on disk.
     """
     now = time.time()
-    existing_keys = {
-        _cookie_key(c)
-        for c in (existing or [])
-        if isinstance(c, dict)
-        and str(c.get("value") or "").strip()
-        and not _cookie_expired(c, now)
-    }
+    existing_expires: Dict[tuple[str, str, str], float] = {}
+    for c in (existing or []):
+        if (
+            isinstance(c, dict)
+            and str(c.get("value") or "").strip()
+            and not _cookie_expired(c, now)
+        ):
+            k = _cookie_key(c)
+            exp = _cookie_expires_ts(c)
+            if k not in existing_expires or exp > existing_expires[k]:
+                existing_expires[k] = exp
     candidates: Dict[tuple[str, str, str], dict] = {}
     for raw_state in states or ():
         try:
@@ -258,12 +282,22 @@ def _bridge_cookies(states: tuple, existing: List[dict] | None = None) -> List[d
             continue
         for cookie in _sanitize_cookies(cookies):
             key = _cookie_key(cookie)
-            if not key[0] or key in existing_keys:
+            if not key[0]:
                 continue
             if not str(cookie.get("value") or "").strip():
                 continue
             if _cookie_expired(cookie, now):
                 continue
+            cand_exp = _cookie_expires_ts(cookie)
+            if key in existing_expires:
+                disk_exp = existing_expires[key]
+                if not (cand_exp > 0 and disk_exp > 0 and cand_exp > disk_exp + 60.0):
+                    continue
+            prev = candidates.get(key)
+            if prev is not None:
+                prev_exp = _cookie_expires_ts(prev)
+                if prev_exp > 0 and (cand_exp <= 0 or cand_exp < prev_exp):
+                    continue
             candidates[key] = cookie
     return list(candidates.values())
 
@@ -605,6 +639,20 @@ class BrowserManager:
     async def start(self):
         self._pw = await async_playwright().start()
         self._chrome_major = await self._detect_chrome_major()
+        self._cdp_backend = XhsCdpBackend(
+            self._pw, self.profiles_root)
+
+    async def _restart_playwright_driver(self) -> None:
+        self._contexts.clear()
+        self._task_pages.clear()
+        self._startup_pages.clear()
+        self._cdp_sessions.clear()
+        old_pw = self._pw
+        self._pw = None
+        if old_pw is not None:
+            with suppress(Exception):
+                await old_pw.stop()
+        self._pw = await async_playwright().start()
         self._cdp_backend = XhsCdpBackend(
             self._pw, self.profiles_root)
 
@@ -1343,21 +1391,34 @@ class BrowserManager:
             kwargs["ignore_default_args"] = ignore_default_args
         try:
             ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
-        except Exception as exc:
-            if relay is not None:
-                with suppress(Exception):
-                    await relay.close()
-            # 浏览器可能在预检查之后、真正启动之前抢先取得原生锁。此时 Chrome
-            # 会把启动转发给现有会话，Patchright 抛出 TargetClosedError。将其
-            # 转换为明确的 Profile 冲突，避免向上层暴露误导性的自动化错误。
-            if profile_is_locked(pdir):
-                await asyncio.sleep(0.25)
+        except Exception as first_exc:
+            exc = first_exc
+            if _is_closed_driver_error(first_exc):
+                _log.warning(
+                    "Patchright 驱动管道已断开 (%s)，正在重建驱动并重试启动浏览器",
+                    first_exc,
+                )
+                try:
+                    await self._restart_playwright_driver()
+                    ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
+                    exc = None
+                except Exception as retry_exc:
+                    exc = retry_exc
+            if exc is not None:
+                if relay is not None:
+                    with suppress(Exception):
+                        await relay.close()
+                # 浏览器可能在预检查之后、真正启动之前抢先取得原生锁。此时 Chrome
+                # 会把启动转发给现有会话，Patchright 抛出 TargetClosedError。将其
+                # 转换为明确的 Profile 冲突，避免向上层暴露误导性的自动化错误。
                 if profile_is_locked(pdir):
-                    self._release_profile_lock(identity.key)
-                    raise BrowserProfileConflictError(
-                        f"Chrome profile is already in use: {pdir}") from exc
-            self._release_profile_lock(identity.key)
-            raise
+                    await asyncio.sleep(0.25)
+                    if profile_is_locked(pdir):
+                        self._release_profile_lock(identity.key)
+                        raise BrowserProfileConflictError(
+                            f"Chrome profile is already in use: {pdir}") from exc
+                self._release_profile_lock(identity.key)
+                raise exc
         self._recent_storage_states.pop(identity.key, None)
         background_headed = (not headless) and (start_minimized or requested_headless)
         if background_headed:

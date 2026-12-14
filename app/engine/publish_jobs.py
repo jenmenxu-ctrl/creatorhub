@@ -994,7 +994,7 @@ class PublishJobMixin:
         if ok and account_id:
             self.risk.record_success(account_id, OperationKind.PUBLISH)
             if (
-                platform == "twitter"
+                platform in {"twitter", "douyin"}
                 and getattr(self, "browser", None) is not None
                 and callable(getattr(self, "_sync_browser_session_state", None))
             ):
@@ -1010,15 +1010,21 @@ class PublishJobMixin:
                             sync_state = ""
                             sync_creator_state = ""
                     if sync_ident is not None:
+                        sync_note = (
+                            "X 发布后已同步浏览器最新登录态"
+                            if platform == "twitter"
+                            else "抖音发布后已同步浏览器最新登录态"
+                        )
                         await self._sync_browser_session_state(
                             account_id,
-                            "twitter",
+                            platform,
                             sync_ident,
                             sync_state,
                             expected_creator_state=sync_creator_state,
                             scope="read",
+                            sync_creator=(True if platform == "douyin" else None),
                             sync_cookie_str=True,
-                            note="X 发布后已同步浏览器最新登录态",
+                            note=sync_note,
                         )
                 except Exception:
                     pass

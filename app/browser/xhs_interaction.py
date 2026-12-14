@@ -145,27 +145,42 @@ class XhsInteractionPolicy:
             await locator.click()
         await self._after_action()
 
+    async def _read_locator_text(self, locator: Any) -> tuple[str, bool]:
+        try:
+            actual = await locator.input_value()
+            return str(actual or ""), False
+        except Exception:
+            actual = await locator.evaluate(
+                "el => el.value ?? el.innerText ?? el.textContent ?? ''"
+            )
+            return str(actual or ""), True
+
     async def _prepare_input(self, locator: Any) -> None:
         await self.click_visible(locator, timeout=10_000)
         await self._pause(0.06, 0.16)
-        has_existing = True
-        try:
-            val = await locator.input_value()
-            has_existing = bool(str(val or ""))
-        except Exception:
-            try:
-                dom_txt = await locator.evaluate(
-                    "el => String(el.value ?? el.innerText ?? el.textContent ?? '')"
-                )
-                has_existing = bool(str(dom_txt or "").strip())
-            except Exception:
-                has_existing = True
+        existing_txt, from_dom = await self._read_locator_text(locator)
+        has_existing = bool(existing_txt.strip() if from_dom else existing_txt)
         if has_existing:
             modifier = "Meta" if sys.platform == "darwin" else "Control"
             await locator.press(f"{modifier}+A")
             await self._pause(0.04, 0.11)
             await locator.press("Backspace")
             await self._pause(0.05, 0.14)
+            rem_txt, rem_dom = await self._read_locator_text(locator)
+            if rem_txt.strip() if rem_dom else rem_txt:
+                if not rem_dom and hasattr(locator, "fill"):
+                    try:
+                        await locator.fill("")
+                        await self._pause(0.05, 0.12)
+                    except Exception:
+                        pass
+                rem_txt2, rem_dom2 = await self._read_locator_text(locator)
+                if rem_txt2.strip() if rem_dom2 else rem_txt2:
+                    alt_mod = "Control" if modifier == "Meta" else "Meta"
+                    await locator.press(f"{alt_mod}+A")
+                    await self._pause(0.04, 0.1)
+                    await locator.press("Backspace")
+                    await self._pause(0.05, 0.12)
 
     async def type_short(self, locator: Any, text: str) -> None:
         await self._prepare_input(locator)
@@ -228,18 +243,36 @@ class XhsInteractionPolicy:
             text = re.sub(r"\n+", "\n", text).strip("\n")
         return text
 
+    @classmethod
+    def _matches_verified_text(cls, actual: str, expected: str, *, is_dom: bool) -> bool:
+        norm_act = cls._normalize_verified_text(actual, multiline=is_dom)
+        norm_exp = cls._normalize_verified_text(expected, multiline=is_dom)
+        if norm_act == norm_exp:
+            return True
+        if is_dom:
+            clean_act = re.sub(r"\s+", "", re.sub(r"\[话题\]#?", "", norm_act))
+            clean_exp = re.sub(r"\s+", "", norm_exp)
+            clean_exp_nohash = clean_exp.replace("#", "")
+            if clean_act == clean_exp or (clean_exp_nohash and clean_exp_nohash in clean_act):
+                return True
+        return False
+
     async def _verify_text(self, locator: Any, expected: str) -> None:
-        from_dom = False
-        try:
-            actual = await locator.input_value()
-        except Exception:
-            from_dom = True
-            actual = await locator.evaluate(
-                "el => el.value ?? el.innerText ?? el.textContent ?? ''")
-        if self._normalize_verified_text(
-                str(actual), multiline=from_dom) != self._normalize_verified_text(
-                expected, multiline=from_dom):
-            raise RuntimeError("小红书文本输入结果与预期不一致")
+        actual, from_dom = await self._read_locator_text(locator)
+        if self._matches_verified_text(actual, expected, is_dom=from_dom):
+            return
+        if not from_dom and hasattr(locator, "fill"):
+            try:
+                await locator.fill(expected)
+                await self._pause(0.08, 0.16)
+                actual, from_dom = await self._read_locator_text(locator)
+                if self._matches_verified_text(actual, expected, is_dom=from_dom):
+                    return
+            except Exception:
+                pass
+        raise RuntimeError(
+            f"小红书文本输入结果与预期不一致 (actual={actual[:40]!r}, expected={expected[:40]!r})"
+        )
 
     async def scroll_step(
         self,

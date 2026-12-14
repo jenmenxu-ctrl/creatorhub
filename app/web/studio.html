@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CreatorHub 一键发布</title>
+  <link rel="stylesheet" href="/static/studio.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧 macOS 轻磨砂素材侧栏 -->
+    <aside class="sidebar">
+      <header class="sidebar-head">
+        <div class="brand-lockup">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-title">CreatorHub</span>
+        </div>
+        <button id="uploadBtn" class="icon-btn" type="button" title="上传本地视频或图片" aria-label="上传素材">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <input id="uploadInput" type="file" accept="video/*,image/*" hidden />
+      </header>
+
+      <div class="sidebar-subhead">
+        <span>媒体库</span>
+        <span id="mediaCount" class="muted-count">0</span>
+      </div>
+
+      <div id="mediaListWrap" class="media-list-wrap">
+        <div id="activeIndicator" class="active-indicator" aria-hidden="true"></div>
+        <ul id="mediaList" class="media-list" role="listbox" aria-label="媒体素材"></ul>
+      </div>
+
+      <footer class="sidebar-foot">
+        <a class="ghost-link" href="/">
+          <span>完整后台</span>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.25M8.5 3.5V7.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </a>
+      </footer>
+    </aside>
+
+    <!-- 右侧纯白画廊舞台 -->
+    <main class="stage-main">
+      <!-- 顶部悬浮 Apple Dynamic Pill -->
+      <div class="pill-dock">
+        <div id="dynamicPill" class="dynamic-pill" data-state="idle">
+          <span class="pill-led" aria-hidden="true"></span>
+          <span id="pillText" class="pill-text">已就绪 · 选择视频即可一键发布</span>
+          <a id="pillLink" class="pill-link" href="#" target="_blank" rel="noopener" hidden>查看结果 ↗</a>
+        </div>
+      </div>
+
+      <section class="workspace-grid">
+        <!-- 左侧动态媒体预览画框 -->
+        <div class="artwork-column">
+          <div class="ambient-aura" aria-hidden="true"></div>
+          <div id="tiltCard" class="media-card">
+            <div class="specular-sheen" aria-hidden="true"></div>
+            <div class="media-viewport" id="mediaViewport">
+              <video id="previewVideo" class="preview-media" autoplay muted loop playsinline preload="metadata" hidden></video>
+              <img id="previewImage" class="preview-media" alt="素材预览" hidden />
+              <div id="emptyStage" class="empty-stage">
+                <span>从左侧选择视频或图片开始</span>
+              </div>
+              <button id="muteToggleBtn" class="mute-pill" type="button" hidden>
+                <svg id="muteIcon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.5 6.2H5.2L8.7 3.3V12.7L5.2 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+                  <path d="M11.2 5.7L14 10.3M14 5.7L11.2 10.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                </svg>
+                <span id="muteLabel">静音播放</span>
+              </button>
+            </div>
+          </div>
+          <div class="artwork-caption">
+            <span id="selectedFileName" class="selected-filename">未选择素材</span>
+            <span id="selectedFileMeta" class="selected-filemeta"></span>
+          </div>
+        </div>
+
+        <!-- 右侧极简发布控制区 -->
+        <div class="control-column">
+          <div class="composer-box">
+            <div class="composer-head">
+              <label for="titleInput" class="section-label">发布文案</label>
+              <button id="smartCopyBtn" class="capsule-btn" type="button">智能写文案</button>
+            </div>
+            <input id="titleInput" class="title-input" type="text" placeholder="一句话标题或金句" autocomplete="off" />
+            <textarea id="descInput" class="desc-input" rows="5" placeholder="简洁正文内容…"></textarea>
+            <input id="topicsInput" class="topics-input" type="text" placeholder="话题标签（逗号分隔，例如：傲慢与偏见,电影片段）" autocomplete="off" />
+          </div>
+
+          <div class="actions-block">
+            <div class="section-label-row">
+              <span class="section-label">一键全自动发布</span>
+              <span class="section-hint">已登录平台直接后台自动发出</span>
+            </div>
+            <button id="publishAllBtn" class="publish-all-btn" type="button">
+              <span class="publish-all-main">一键发布全部平台</span>
+              <span id="publishAllSub" class="publish-all-sub">从 X 到 YouTube 依次自动发出</span>
+            </button>
+            <div id="platformGrid" class="platform-grid"></div>
+
+            <div class="moments-row">
+              <button id="momentsBtn" class="moments-btn" type="button">
+                <span class="moments-btn-main">备料发朋友圈</span>
+                <span class="moments-btn-sub">自动复制文案并备好桌面素材</span>
+              </button>
+              <button id="clearMomentsBtn" class="clear-staging-btn" type="button" hidden>
+                清空桌面素材 (<span id="momentsCount">0</span>)
+              </button>
+            </div>
+          </div>
+
+          <div class="receipts-block">
+            <div class="section-label-row">
+              <span class="section-label">最近动态</span>
+            </div>
+            <ul id="receiptList" class="receipt-list"></ul>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 苹果风全屏预览灯箱（点击照片放大细看 / 点击视频直接播放） -->
+  <div id="mediaLightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="媒体预览">
+    <button id="lightboxClose" class="lightbox-close" type="button" aria-label="关闭预览">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <div id="lightboxStage" class="lightbox-stage">
+      <img id="lightboxImage" class="lightbox-image" alt="大图预览" hidden />
+      <video id="lightboxVideo" class="lightbox-video" controls playsinline hidden></video>
+    </div>
+    <div id="lightboxHint" class="lightbox-hint">点击图片可 1:1 放大细看 · 按 Esc 关闭</div>
+  </div>
+
+  <script src="/static/studio.js"></script>
+</body>
+</html>

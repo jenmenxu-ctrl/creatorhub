@@ -179,6 +179,14 @@ def _copy_account_data(kept: DouyinAccount, accounts: list[DouyinAccount]) -> No
         if value:
             setattr(kept, name, value)
 
+    refresh_times = [row.last_cookie_refresh_at for row in accounts if row.last_cookie_refresh_at]
+    if refresh_times:
+        kept.last_cookie_refresh_at = max(refresh_times)
+    elif newest_first and newest_first[0] is not kept and (
+        newest_first[0].storage_state or newest_first[0].creator_storage_state
+    ):
+        kept.last_cookie_refresh_at = datetime.utcnow()
+
     # 若保留记录尚未绑定代理而新记录已绑定代理，补齐代理与 proxy_id(不覆盖既有固定代理)
     if not kept.proxy:
         donor = next((row for row in newest_first if row.proxy), None)
@@ -211,6 +219,20 @@ def _merge_one(
 ) -> AccountMerge:
     kept_id, removed_id = int(kept.id), int(removed.id)
     removed_profile = str(removed.profile_dir or "")
+    is_removed_newer = (
+        (removed.created_at or datetime.min, int(removed.id or 0))
+        > (kept.created_at or datetime.min, int(kept.id or 0))
+    )
+    if (
+        is_removed_newer
+        and removed_profile
+        and Path(removed_profile).exists()
+        and (kept.browser_backend or "default") == (removed.browser_backend or "default")
+        and (kept.browser_runtime_id or "") == (removed.browser_runtime_id or "")
+    ):
+        old_kept_profile = str(kept.profile_dir or "")
+        kept.profile_dir = removed_profile
+        removed_profile = old_kept_profile
     _copy_account_data(kept, [kept, removed])
     session.add(kept)
     session.flush()
