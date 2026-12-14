@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime
 import hashlib
 import json
 import mimetypes
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any
 from urllib.parse import quote
@@ -58,6 +60,21 @@ SKIP_SUFFIXES = frozenset({".crdownload", ".download", ".part", ".tmp"})
 _UUID_HEX_RE = re.compile(r"^[0-9a-f]{24,}$", re.IGNORECASE)
 _UUID_IN_TEXT_RE = re.compile(r"\b[0-9a-f]{24,}\b", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_MEDIA_TECH_SUFFIX_RE = re.compile(
+    r"(?:^|[_\-\s]+)(?:2160p|1440p|1080p|720p|4k|8k|60fps|30fps|120fps|1080p60|720p60|60帧|30帧|120帧|hdr|prores|hevc)(?=[_\-\s]|$)",
+    re.IGNORECASE,
+)
+_FALLBACK_COPY_MARKERS: tuple[str, ...] = (
+    "本地大模型暂未就绪",
+    "请先点击「智能写文案」",
+    "点击右上角「智能写文案」重试",
+)
+_PLATFORM_TITLE_LIMITS: dict[str, int] = {
+    "xhs": 20,
+    "douyin": 30,
+    "bilibili": 80,
+    "youtube": 100,
+}
 
 LOCAL_LLM_ENDPOINTS: tuple[str, ...] = (
     "http://127.0.0.1:18888",
@@ -65,7 +82,9 @@ LOCAL_LLM_ENDPOINTS: tuple[str, ...] = (
     "http://127.0.0.1:1234",
 )
 PREFERRED_VLM_MODELS: tuple[str, ...] = (
+    "Qwen4-35B-A3B-oQ6e-mtp:qwen4-fast",
     "Qwen4-35B-A3B-oQ4e-mtp:qwen4-fast",
+    "Qwen4-35B-A3B-oQ6e-mtp",
     "Qwen4-35B-A3B-oQ4e-mtp",
     "Qwen3.8-Flash-Next-Uncensored-oQ4e-100K-MTP",
 )
@@ -397,7 +416,64 @@ def _probe_video_duration(video_path: Path) -> float:
     return 0.0
 
 
-def _extract_media_frames_b64(media_path: Path) -> list[str]:
+_OCR_SWIFT_SCRIPT = """import AppKit
+import Foundation
+import Vision
+
+let dir = CommandLine.arguments[1]
+let files = (try? FileManager.default.contentsOfDirectory(atPath: dir).sorted()) ?? []
+for name in files where name.hasSuffix(".jpg") {
+    let url = URL(fileURLWithPath: dir).appendingPathComponent(name)
+    guard let img = NSImage(contentsOf: url),
+          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { continue }
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.recognitionLanguages = ["zh-Hans", "en-US"]
+    req.usesLanguageCorrection = true
+    let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+    try? handler.perform([req])
+    let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    if !lines.isEmpty {
+        print(lines.joined(separator: " | "))
+    }
+}
+"""
+
+
+def _ocr_frame_paths_macos(td_path: Path) -> list[str]:
+    if sys.platform != "darwin":
+        return []
+    swift_bin = "/usr/bin/swift"
+    if not Path(swift_bin).is_file():
+        return []
+    script_path = td_path / "_ocr.swift"
+    try:
+        script_path.write_text(_OCR_SWIFT_SCRIPT, encoding="utf-8")
+        res = subprocess.run(
+            [swift_bin, str(script_path), str(td_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        lines: list[str] = []
+        total_chars = 0
+        for raw in res.stdout.splitlines():
+            clean = re.sub(r"\s+", " ", raw).strip()
+            if not clean or (lines and lines[-1] == clean):
+                continue
+            if total_chars + len(clean) > 900:
+                break
+            lines.append(clean)
+            total_chars += len(clean)
+        return lines
+    except Exception:
+        return []
+
+
+def _extract_media_visual_context(media_path: Path) -> tuple[list[str], list[str]]:
     ffmpeg = _resolve_bin(FFMPEG_BIN, "ffmpeg")
     ext = media_path.suffix.lower()
     frames: list[str] = []
@@ -413,7 +489,7 @@ def _extract_media_frames_b64(media_path: Path) -> list[str]:
                     "-i",
                     str(media_path),
                     "-vf",
-                    "scale='min(768,iw)':-2",
+                    "scale='min(960,iw)':-2",
                     "-q:v",
                     "4",
                     str(out),
@@ -423,23 +499,26 @@ def _extract_media_frames_b64(media_path: Path) -> list[str]:
                 timeout=10,
                 check=False,
             )
+            ocr_lines: list[str] = []
             if res.returncode == 0 and out.is_file() and out.stat().st_size > 0:
                 frames.append(base64.b64encode(out.read_bytes()).decode("ascii"))
+                ocr_lines = _ocr_frame_paths_macos(td_path)
             elif media_path.stat().st_size < 3 * 1024 * 1024:
                 frames.append(base64.b64encode(media_path.read_bytes()).decode("ascii"))
-            return frames
+            return frames, ocr_lines
 
         dur = _probe_video_duration(media_path)
         if dur >= 4.0:
-            ratios = (0.08, 0.32, 0.62, 0.88)
+            ratios = (0.04, 0.14, 0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.84, 0.94)
             timestamps = [max(0.2, min(dur - 0.3, dur * r)) for r in ratios]
         elif dur > 0.6:
             timestamps = [max(0.1, dur * 0.2), max(0.2, dur * 0.7)]
         else:
             timestamps = [0.2, 2.0, 5.0]
 
+        saved_paths: list[Path] = []
         for idx, ts in enumerate(timestamps):
-            out = td_path / f"f{idx}.jpg"
+            out = td_path / f"f{idx:02d}.jpg"
             res = subprocess.run(
                 [
                     ffmpeg,
@@ -451,9 +530,9 @@ def _extract_media_frames_b64(media_path: Path) -> list[str]:
                     "-vframes",
                     "1",
                     "-vf",
-                    "scale=640:-2",
+                    "scale=960:-2",
                     "-q:v",
-                    "5",
+                    "4",
                     str(out),
                 ],
                 stdout=subprocess.DEVNULL,
@@ -462,8 +541,57 @@ def _extract_media_frames_b64(media_path: Path) -> list[str]:
                 check=False,
             )
             if res.returncode == 0 and out.is_file() and out.stat().st_size > 0:
-                frames.append(base64.b64encode(out.read_bytes()).decode("ascii"))
+                saved_paths.append(out)
+
+        ocr_lines = _ocr_frame_paths_macos(td_path) if saved_paths else []
+        if len(saved_paths) >= 10:
+            pick_indices = (0, 2, 4, 6, 8, 9)
+        elif len(saved_paths) > 6:
+            step = (len(saved_paths) - 1) / 5.0
+            pick_indices = tuple(sorted({round(i * step) for i in range(6)}))
+        else:
+            pick_indices = tuple(range(len(saved_paths)))
+
+        for i in pick_indices:
+            frames.append(base64.b64encode(saved_paths[i].read_bytes()).decode("ascii"))
+        return frames, ocr_lines
+
+
+def _extract_media_frames_b64(media_path: Path) -> list[str]:
+    frames, _ = _extract_media_visual_context(media_path)
     return frames
+
+
+def _clean_media_name_hint(raw_name: str) -> str:
+    if not raw_name or _is_uuid_stem(raw_name):
+        return ""
+    stem = re.sub(r"^(douyin|xhs|bilibili|tiktok|youtube)_", "", Path(raw_name).stem, flags=re.IGNORECASE)
+    stem = _MEDIA_TECH_SUFFIX_RE.sub("", stem)
+    return re.sub(r"\s+", " ", stem.replace("_", " ")).strip()
+
+
+def _validate_publish_copy(title: str, desc: str) -> None:
+    if not title and not desc:
+        raise HTTPException(422, "文案为空，请先点击「智能写文案」生成文案后再发布")
+    if _UUID_IN_TEXT_RE.search(title) or _UUID_IN_TEXT_RE.search(desc):
+        raise HTTPException(422, "检测到标题或正文包含随机文件名乱码，请先点击「智能写文案」生成正文后再发布")
+    combined = f"{title}\n{desc}"
+    if any(marker in combined for marker in _FALLBACK_COPY_MARKERS):
+        raise HTTPException(422, "当前文案为大模型未就绪提示，请点击「智能写文案」成功生成后再发布")
+
+
+def _fit_platform_title(title: str, platform: str) -> str:
+    text = title.strip()
+    limit = _PLATFORM_TITLE_LIMITS.get(platform)
+    if not limit or len(text) <= limit:
+        return text
+    clipped = text[:limit].rstrip()
+    for sep in ("，", "。", "、", "：", "；", "！", "？", ",", " "):
+        pos = clipped.rfind(sep)
+        if pos >= max(8, limit // 2):
+            clipped = clipped[:pos].rstrip("，。、：；！？, ")
+            break
+    return clipped.rstrip("，。、：；！？, ") or text[:limit].rstrip()
 
 
 async def _discover_local_vlm() -> tuple[str, str] | None:
@@ -473,17 +601,27 @@ async def _discover_local_vlm() -> tuple[str, str] | None:
                 resp = await client.get(f"{base_url}/v1/models")
                 if resp.status_code != 200:
                     continue
-                models = resp.json().get("data") or []
-                ids = [
-                    str(m.get("id") or "").strip()
-                    for m in models
+                models = [
+                    m for m in (resp.json().get("data") or [])
                     if m.get("id") and "embed" not in str(m.get("id")).lower()
                 ]
+                ids = [str(m.get("id") or "").strip() for m in models]
                 if not ids:
                     continue
+                for mid in ids:
+                    low = mid.lower()
+                    if "qwen4" in low and "fast" in low:
+                        return base_url, mid
+                for mid in ids:
+                    low = mid.lower()
+                    if "qwen4" in low and not low.endswith((":qwen4-xhigh", ":qwen4-agent")):
+                        return base_url, mid
                 for pref in PREFERRED_VLM_MODELS:
                     if pref in ids:
                         return base_url, pref
+                for m in models:
+                    if str(m.get("model_type") or "").lower() == "vlm":
+                        return base_url, str(m["id"]).strip()
                 return base_url, ids[0]
             except Exception:
                 continue
@@ -516,13 +654,19 @@ def _parse_vlm_copy_json(raw_text: str) -> dict[str, str] | None:
     desc = str(parsed.get("desc") or "").strip()
     raw_topics = parsed.get("topics") or ""
     if isinstance(raw_topics, list):
-        topics = ",".join(str(x).strip().lstrip("#") for x in raw_topics if str(x).strip())
+        raw_parts = [str(x).strip().lstrip("#") for x in raw_topics]
     else:
-        topics = ",".join(
-            part.strip().lstrip("#")
-            for part in str(raw_topics).replace("，", ",").split(",")
-            if part.strip()
-        )
+        raw_parts = [part.strip().lstrip("#") for part in str(raw_topics).replace("，", ",").split(",")]
+    deduped_topics: list[str] = []
+    seen_topics: set[str] = set()
+    for part in raw_parts:
+        if not part or part in seen_topics:
+            continue
+        seen_topics.add(part)
+        deduped_topics.append(part)
+        if len(deduped_topics) >= 5:
+            break
+    topics = ",".join(deduped_topics)
     if not title or not desc:
         return None
     if _UUID_IN_TEXT_RE.search(title) or _UUID_IN_TEXT_RE.search(desc):
@@ -547,28 +691,50 @@ async def _generate_copy_with_local_vlm(
 
     base_url, model_id = found
     frames: list[str] = []
+    ocr_lines: list[str] = []
     if media_path is not None and media_path.is_file():
-        frames = await asyncio.to_thread(_extract_media_frames_b64, media_path)
+        frames, ocr_lines = await asyncio.to_thread(_extract_media_visual_context, media_path)
 
-    name_hint = ""
-    if raw_name and not _is_uuid_stem(raw_name):
-        name_hint = re.sub(r"^(douyin|xhs|bilibili|tiktok|youtube)_", "", Path(raw_name).stem, flags=re.IGNORECASE).strip()
+    name_hint = _clean_media_name_hint(raw_name)
+    now_year = datetime.now().year
 
     system_prompt = (
-        "你是一位深谙短视频、X 与小红书算法传播规律的资深爆款内容总监。\n"
-        "你的任务是结合视觉画面帧与主题线索，写出让人一眼停下来、并愿意耐心把视频看到底的高完播率文案。\n"
+        "你是一位深谙短视频、X 与小红书算法传播规律的资深内容总监，同时具备严谨的科学/数学事实核查意识。\n"
+        "你的任务是结合视频多帧真实画面、画面字幕线索与主题信息，写出让人一眼停下来、并愿意看到底的高完播率文案。\n"
         "硬性要求：\n"
-        "1. title（14-26字强钩子标题）：用反常识、扎心共鸣、认知差或精准悬念作为开头钩子，直击痛点。\n"
-        "2. desc（60-130字精炼正文，2-3句话）：承接标题钩子，说透画面与故事里的核心价值或情绪反转，并在最后留一个克制自然的完播牵引或互动问题。\n"
-        "3. topics（3-5个精准话题，英文逗号分隔，绝对不要带 # 号）。\n"
-        "4. 严格禁止输出哈希乱码、机器水词（绝不能出现“简单记录这一刻”“值得慢下来看一遍”“分享一个视频”等空话），禁止堆砌 Emoji。\n"
-        "5. 只输出单个标准 JSON 对象：{\"title\":\"...\",\"desc\":\"...\",\"topics\":\"...\"}，不要输出解释或 Markdown 代码块。"
+        "1. title（14-20字强钩子标题，务必不超过20字以完整适配小红书与各平台）：用反常识、认知差或精准悬念作为开头钩子。\n"
+        "2. desc（60-120字精炼正文，2-3句话）：紧扣画面与字幕故事线里的核心价值或转折，最后留一个克制自然的完播牵引或互动问题。\n"
+        "3. topics（3-5个精准话题，英文逗号分隔，绝对不要带 # 号，不超过5个）。\n"
+        "4. 事实零错误红线：\n"
+        "   - 计算距今年数时严格以传入的当前年份为准（例如 1859 年至 2026 年为 167 年，不要算错）；\n"
+        "   - 严禁把画面中出现的运算结果或公式数值（如 1601、1681 等）误当作历史年份；\n"
+        "   - 严格区分直觉比喻与数学术语（例如黎曼猜想的非平凡零点位于「实部为 1/2 的临界线」，不要误写成「压缩在一条曲线上」）；\n"
+        "   - 优先紧扣字幕与画面呈现的真实故事主线，严禁把悬赏金额或范围数字张冠李戴，不确定的具体数字宁可不写。\n"
+        "5. 严格禁止输出哈希乱码、分辨率/帧率后缀（如 1080p60、60帧、4K）、机器水词（绝不能出现“简单记录这一刻”“值得慢下来看一遍”“分享一个视频”等空话），禁止堆砌 Emoji。\n"
+        "6. 只输出单个标准 JSON 对象：{\"title\":\"...\",\"desc\":\"...\",\"topics\":\"...\"}，不要输出解释或 Markdown 代码块。"
     )
 
     hint_line = f"素材主题线索：{name_hint}" if name_hint else "无有效文件名线索，请完全依据传入的画面内容判断主题。"
-    plat_line = f"目标发布平台侧重：{platform}" if platform else "适配主流短视频与社媒平台（抖音 / X / B站 / 小红书）"
+    plat_line = f"目标发布平台侧重：{platform}" if platform else "适配主流短视频与社媒平台（X / 抖音 / B站 / 小红书 / TikTok / YouTube）"
+    year_line = f"当前年份：{now_year}年"
+    ocr_line = (
+        "画面按时间顺序识别到的字幕与关键词（可能含少量识别字符误差，请结合画面纠正）：\n"
+        + "\n".join(f"- {ln}" for ln in ocr_lines)
+        if ocr_lines
+        else ""
+    )
     refresh_line = "请务必换一个与之前截然不同的锐利切入角度写全新钩子。" if refresh else ""
-    user_text = f"{hint_line}\n{plat_line}\n已截取 {len(frames)} 帧真实画面，请仔细观察画面里的图形、文案与情绪后直接输出 JSON。{refresh_line}".strip()
+    user_text = "\n".join(
+        part
+        for part in (
+            hint_line,
+            plat_line,
+            year_line,
+            ocr_line,
+            f"已截取 {len(frames)} 帧真实画面，请仔细观察画面里的图形、文案与情绪，严格核对数字与事实后直接输出 JSON。{refresh_line}",
+        )
+        if part
+    ).strip()
 
     content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
     for b64 in frames:
@@ -580,8 +746,8 @@ async def _generate_copy_with_local_vlm(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": content_parts if frames else user_text},
         ],
-        "temperature": 0.9 if refresh else 0.72,
-        "max_tokens": 500,
+        "temperature": 0.85 if refresh else 0.65,
+        "max_tokens": 1200,
     }
 
     async with httpx.AsyncClient(trust_env=False, timeout=50.0) as client:
@@ -636,10 +802,9 @@ def _fallback_smart_copy(path_str: str, name_str: str, warning: str = "") -> dic
         }
     else:
         title_text = "视频已就绪，请先点击「智能写文案」"
-        if not _UUID_HEX_RE.fullmatch(raw_stem):
-            clean = re.sub(r"^(douyin|xhs|bilibili|tiktok|youtube)_", "", raw_stem, flags=re.IGNORECASE).replace("_", " ").strip()
-            if clean:
-                title_text = clean[:32]
+        clean = _clean_media_name_hint(raw_stem)
+        if clean:
+            title_text = clean[:32]
         base = {
             "title": title_text,
             "desc": "本地大模型暂未就绪，请确认本地模型控制台已启动后点击右上角「智能写文案」重试。",
@@ -851,8 +1016,7 @@ async def studio_quick_publish(body: QuickPublishIn, request: Request):
     title_clean = body.title.strip()
     desc_clean = body.desc.strip()
 
-    if _UUID_IN_TEXT_RE.search(title_clean) or _UUID_IN_TEXT_RE.search(desc_clean):
-        raise HTTPException(422, "检测到标题或正文包含随机文件名乱码，请先点击「智能写文案」生成正文后再发布")
+    _validate_publish_copy(title_clean, desc_clean)
 
     if platform == "wechat_moments":
         media_file = _validate_media_path(body.media_path) if body.media_path else None
@@ -912,7 +1076,7 @@ async def studio_quick_publish(body: QuickPublishIn, request: Request):
     pub_in = publishing.PublishIn(
         account_id=acc.id,
         media_type=inferred_type,
-        title=title_clean,
+        title=_fit_platform_title(title_clean, platform),
         desc=desc_clean,
         topics=body.topics.strip(),
         media_paths=media_paths,
@@ -1003,7 +1167,7 @@ async def _run_publish_all_batch(
             item["live_stage"] = f"正在准备提交到 {item['label']}…"
 
             try:
-                eff_title = title[:20] if plat == "xhs" else title
+                eff_title = _fit_platform_title(title, plat)
                 pub_in = publishing.PublishIn(
                     account_id=acc_id,
                     media_type=media_type,
@@ -1095,10 +1259,7 @@ async def studio_publish_all(body: PublishAllIn):
 
     title_clean = body.title.strip()
     desc_clean = body.desc.strip()
-    if not title_clean and not desc_clean:
-        raise HTTPException(422, "文案为空，请先点击「智能写文案」生成文案后再发布")
-    if _UUID_IN_TEXT_RE.search(title_clean) or _UUID_IN_TEXT_RE.search(desc_clean):
-        raise HTTPException(422, "检测到标题或正文包含随机文件名乱码，请先点击「智能写文案」生成正文后再发布")
+    _validate_publish_copy(title_clean, desc_clean)
 
     media_paths: list[str] = []
     if body.media_path.strip():

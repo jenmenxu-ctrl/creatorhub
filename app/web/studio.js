@@ -74,6 +74,11 @@
   };
 
   const UUID_HASH_RE = /\b[0-9a-f]{24,}\b/i;
+  const FALLBACK_COPY_MARKERS = [
+    "本地大模型暂未就绪",
+    "请先点击「智能写文案」",
+    "点击右上角「智能写文案」重试",
+  ];
 
   function cleanDisplayName(itemOrName) {
     if (itemOrName && typeof itemOrName === "object" && itemOrName.display_name) {
@@ -263,7 +268,7 @@
 
   function renderReceipts() {
     els.receiptList.innerHTML = "";
-    const recent = state.tasks.slice(0, 3);
+    const recent = state.tasks.slice(0, 8);
     if (!recent.length) {
       const li = document.createElement("li");
       li.className = "receipt-item";
@@ -560,6 +565,11 @@
     }
     if (UUID_HASH_RE.test(title) || UUID_HASH_RE.test(desc)) {
       setPill("error", "检测到标题或正文含随机文件名乱码，请点击「智能写文案」重写");
+      return false;
+    }
+    const combined = `${title}\n${desc}`;
+    if (FALLBACK_COPY_MARKERS.some((marker) => combined.includes(marker))) {
+      setPill("error", "当前为大模型未就绪提示文案，请先点击「智能写文案」成功生成后再发布");
       return false;
     }
     return true;

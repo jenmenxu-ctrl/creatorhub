@@ -1779,11 +1779,17 @@ async def _read_tiktok_upload_state(page) -> dict:
                     'загрузка',
                 ];
                 const processingKws = [
-                    'running a copyright check', 'copyright check', 'checking',
+                    'running a copyright check', 'copyright check in progress', 'checking',
                     'processing', 'transcoding', 'converting', 'preparing',
-                    '转码中', '处理中', '正在处理', '正在检查', '检测中', '版权检测',
-                    '内容检查', '處理中', '檢查中', '処理中', '확인 중',
+                    '转码中', '处理中', '正在处理', '正在检查', '检测中', '正在版权检测',
+                    '正在内容检查', '處理中', '檢查中', '処理中', '확인 중',
                     'verificando', 'comprobando', 'vérification', 'überprüfung', 'processando',
+                ];
+                const staticSettingKws = [
+                    "we'll check if your video",
+                    "we'll check your content",
+                    'automatic checks',
+                    'content check lite',
                 ];
                 const doneCheckKws = [
                     'no issues found', 'checks complete', 'check complete',
@@ -1835,7 +1841,10 @@ async def _read_tiktok_upload_state(page) -> dict:
                         sawUploading = true;
                         if (!snippet) snippet = txt.slice(0, 80);
                     }
-                    if (processingKws.some(k => low.includes(k)) && !doneCheckKws.some(k => low.includes(k))) {
+                    const isStaticSettingCard = staticSettingKws.some(k => low.includes(k))
+                        && !low.includes('running a copyright check')
+                        && !low.includes('checking');
+                    if (!isStaticSettingCard && processingKws.some(k => low.includes(k)) && !doneCheckKws.some(k => low.includes(k))) {
                         sawProcessing = true;
                         if (!snippet) snippet = txt.slice(0, 80);
                     }
@@ -1971,11 +1980,29 @@ async def _wait_publish_button(
     last_btn_state = "missing"
 
     while True:
+        up_state = await _read_tiktok_upload_state(page)
+        phase = up_state["phase"]
+        label = up_state["label"]
+        sig = up_state["signature"]
+
         button, btn_state = await _inspect_publish_button(
             page, save_as_draft=save_as_draft)
         last_btn_state = btn_state
-        if button is not None and btn_state == "ready":
-            return button, "ready", ""
+        if (
+            button is not None
+            and btn_state == "ready"
+            and phase not in ("uploading", "processing")
+        ):
+            await human_wait(page, 1500)
+            button2, btn_state2 = await _inspect_publish_button(
+                page, save_as_draft=save_as_draft)
+            up_state2 = await _read_tiktok_upload_state(page)
+            if (
+                button2 is not None
+                and btn_state2 == "ready"
+                and up_state2["phase"] not in ("uploading", "processing")
+            ):
+                return button2, "ready", ""
 
         current_url = str(getattr(page, "url", "") or "").lower()
         if "/login" in current_url:
@@ -1998,10 +2025,6 @@ async def _wait_publish_button(
             await human_wait(page, 1200)
             continue
 
-        up_state = await _read_tiktok_upload_state(page)
-        phase = up_state["phase"]
-        label = up_state["label"]
-        sig = up_state["signature"]
         net_active = bool(net_monitor is not None and net_monitor.consume_new())
 
         if sig:
@@ -2077,7 +2100,24 @@ async def publish_tiktok(
     ctx = await mgr.open_headed(identity)
     page = await ctx.new_page()
     net_monitor: UploadNetworkMonitor | None = None
+    submit_req_sent = False
+    submit_listener_attached = False
     clicked = False
+
+    def _on_submit_request(req) -> None:
+        nonlocal submit_req_sent
+        try:
+            if str(getattr(req, "method", "") or "").upper() != "POST":
+                return
+            u = str(getattr(req, "url", "") or "").lower()
+            if any(k in u for k in (
+                "item/create", "aweme/v1/create", "project/post",
+                "tiktokstudio/api", "api/v1/item", "/publish",
+            )):
+                submit_req_sent = True
+        except Exception:
+            pass
+
     try:
         await _notify_stage(on_stage, "正在打开 TikTok Studio 并加载上传页…")
         upload, page_state, page_detail = await _open_upload_page(
@@ -2215,9 +2255,15 @@ async def publish_tiktok(
                 return False, "", f"设置自定义封面后未就绪：{wait_detail}诊断截图:{png or 'data/debug'}"
 
         await _dismiss_blocking_non_cover_modals(page)
+        fresh_btn = await _publish_button(page, save_as_draft=save_as_draft)
+        target_btn = fresh_btn or button
+        page.on("request", _on_submit_request)
+        submit_listener_attached = True
         await _notify_submit(on_submit)
         clicked = True
-        await DEFAULT_HUMAN_ENGINE.click_locator(button, page=page, timeout=5000)
+        await DEFAULT_HUMAN_ENGINE.click_locator(target_btn, page=page, timeout=5000)
+        first_click_at = asyncio.get_running_loop().time()
+        retry_clicked = False
         _log(f"已点击{action_label}，等待平台确认")
         await _notify_stage(on_stage, f"已点击「{action_label}」，等待 TikTok 确认…")
 
@@ -2240,6 +2286,10 @@ async def publish_tiktok(
                 except Exception:
                     pass
 
+        post_confirm_re = re.compile(
+            r"^(?:Continue to post|Post now|Post anyway|继续发布|仍要发布)$",
+            re.IGNORECASE,
+        )
         deadline = asyncio.get_running_loop().time() + max(90, int(timeout_seconds))
         verify_notified = False
         success_texts = _DRAFT_SUCCESS_TEXT if save_as_draft else _SUCCESS_TEXT
@@ -2271,6 +2321,37 @@ async def publish_tiktok(
                     f"需要人工安全验证（页面提示「{verification}」），请在弹出的 TikTok 窗口里完成验证",
                 )
                 _log(f"等待用户在可见窗口完成“{verification}”")
+            if not save_as_draft and not verification:
+                try:
+                    confirm_modal_btn = await _first_visible_in_locator(
+                        page.locator('[role="dialog"], [aria-modal="true"], [class*="TUXModal" i]')
+                        .locator('button, [role="button"]')
+                        .filter(has_text=post_confirm_re),
+                        require_enabled=True,
+                    )
+                    if confirm_modal_btn is not None:
+                        await DEFAULT_HUMAN_ENGINE.click_locator(confirm_modal_btn, page=page, timeout=3000)
+                        _log("已自动确认 TikTok 发布二次弹窗")
+                        await human_wait(page, 1000)
+                        continue
+                except Exception:
+                    pass
+                if (
+                    not retry_clicked
+                    and not submit_req_sent
+                    and "/upload" in current
+                    and (asyncio.get_running_loop().time() - first_click_at) >= 12.0
+                ):
+                    retry_btn, retry_state = await _inspect_publish_button(page, save_as_draft=False)
+                    if retry_btn is not None and retry_state == "ready":
+                        retry_clicked = True
+                        _log("首次点击 TikTok 发布后未检测到提交请求且按钮仍处于可点击态，重新聚焦并补点一次")
+                        try:
+                            await DEFAULT_HUMAN_ENGINE.click_locator(retry_btn, page=page, timeout=5000)
+                            await human_wait(page, 1000)
+                            continue
+                        except Exception:
+                            pass
             await human_wait(page, 1000)
 
         png = await _dump(page, "unconfirmed")
@@ -2287,6 +2368,11 @@ async def publish_tiktok(
         prefix = "write_uncertain:" if clicked else ""
         return False, "", f"{prefix}TikTok 发布异常:{exc!r}"
     finally:
+        if submit_listener_attached:
+            try:
+                page.remove_listener("request", _on_submit_request)
+            except Exception:
+                pass
         if net_monitor is not None:
             net_monitor.detach()
         try:
